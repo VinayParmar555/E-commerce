@@ -28,7 +28,7 @@ async def see_categories(_:None=Depends(rate_limit(10,60,ip_key)), db:Session=De
 
 @router.put("/update")
 async def update_existing_category(new_category:CategoryBase, id:int, db:Session=Depends(get_db), current_user:Users=Depends(get_current_user)):
-    if not current_user.is_active:
+    if not current_user.is_admin:
         raise HTTPException(status_code=401, detail="Admins only!")
     db_category = update_category(db, id, new_category)
     if not db_category:
