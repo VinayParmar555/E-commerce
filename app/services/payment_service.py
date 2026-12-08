@@ -5,11 +5,12 @@ from sqlalchemy.orm import Session
 from app.config.settings import settings
 from app.db.models.order import Order
 from app.db.models.shipping import ShippingStatus as ModelShipStatus
-from app.exception.checkout import OrderError, PaymentError, RazorpayPaymentFailed
+from app.exception.checkout import InsufficientStockError, OrderError, PaymentError, RazorpayPaymentFailed
 from app.schema.order import OrderStatus
 from app.schema.payment import PaymentCreate, PaymentGateway, PaymentResponseRazorpay, PaymentStatus
 from app.db.models.payment import Payment
 from app.schema.shipping import ShippingStatus as SchemaShipStatus
+from app.services.stock_service import quantities_of, release_stock, reserve_stock
 from app.utils.mock_id import generate_mock_id
 
 RAZORPAY_KEY_ID=settings.RAZORPAY_KEY_ID
@@ -77,7 +78,8 @@ def create_payment(db:Session, user_id:int, order:Order, data:PaymentCreate) -> 
         pg_signature=pg_signature
     )
     db.add(payment)
-    db.commit()
+    # flush, not commit: the caller owns the transaction, so order, payment and stock commit (or roll back) together
+    db.flush()
     db.refresh(payment)
     return PaymentResponseRazorpay(payment=payment, rz_data=rz_data)
 
@@ -100,30 +102,55 @@ def process_razorpay_webhook(db:Session, payload:dict, signature:str):
         raise OrderError("Order not found")
 
     if event == "payment.captured":
+        if payment.status == PaymentStatus.success:
+            # duplicate delivery
+            return {"status": "ignored"}
+
+        stock_missing = False
+        if order.status == OrderStatus.cancelled:
+            # an earlier failure released the stock, so take it again for the retried payment
+            try:
+                reserve_stock(db, quantities_of(order.items))
+            except InsufficientStockError:
+                stock_missing = True
+
         payment.status = PaymentStatus.success
         payment.is_paid = True
         payment.pg_payment_id = pg_payment_id
         payment.pg_signature = signature
 
-        order.status = OrderStatus.confirmed
+        if stock_missing:
+            # the money is in but the goods are gone: keep the order cancelled and let someone refund it
+            db.commit()
+            return {"status": "stock_unavailable"}
 
-        ship_status = ModelShipStatus(order_id=order.id, status=SchemaShipStatus.processing)
-        db.add(ship_status)
+        order.status = OrderStatus.confirmed
+        _set_shipping_status(db, order, SchemaShipStatus.processing)
 
     elif event == "payment.failed":
+        if payment.status != PaymentStatus.pending:
+            # duplicate delivery, or a late failure for an order that is already paid
+            return {"status": "ignored"}
+
         payment.status = PaymentStatus.failed
         payment.is_paid = False
 
         order.status = OrderStatus.cancelled
-
-        ship_status = ModelShipStatus(order_id=order.id, status=SchemaShipStatus.cancelled)
-        db.add(ship_status)
+        release_stock(db, quantities_of(order.items))
+        _set_shipping_status(db, order, SchemaShipStatus.cancelled)
 
     else:
         return {"status": "ignored"}
 
     db.commit()
     return {"status": "success"}
+
+def _set_shipping_status(db:Session, order:Order, status:SchemaShipStatus):
+    """One shipping status row per order: update it if it exists (a retried payment), create it otherwise."""
+    if order.shippingstatus:
+        order.shippingstatus.status = status
+    else:
+        db.add(ModelShipStatus(order_id=order.id, status=status))
 
 def fetch_payment_status(db:Session, user_id:int, order_id:int):
     payment = db.query(Payment).filter(Payment.user_id==user_id, Payment.order_id==order_id).first()
