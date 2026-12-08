@@ -15,8 +15,8 @@ The application is fully containerized and deployed on **Render**.
 - **Role-Based Access Control** — Centralized `get_current_user` dependency for admin-only routes
 - **Product Management** — Full CRUD with category support, bulk import, pagination & filtering
 - **Shopping Cart** — Add, view, update, and remove cart items with stock validation
-- **Order & Checkout** — Cart-to-order flow with address validation and atomic stock deduction
-- **Payment Integration** — Razorpay (live) + mock gateway for testing; webhook with HMAC verification
+- **Order & Checkout** — Cart-to-order flow with address validation. Order, payment, stock deduction and cart clearing happen in one database transaction, with row-level locking (`SELECT ... FOR UPDATE`) so concurrent checkouts cannot oversell stock
+- **Payment Integration** — Razorpay (live) + mock gateway for testing; HMAC-verified, idempotent webhook that reserves and releases stock
 - **Shipping Management** — Address CRUD and order shipping status tracking
 - **Redis Caching** — Product listing cache with msgpack serialization and TTL-based invalidation
 - **Rate Limiting** — Redis-backed rate limiter with IP and user-level strategies
@@ -79,12 +79,12 @@ The application is fully containerized and deployed on **Render**.
 ### Orders (`/order`)
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/order/checkout` | Checkout and place order |
+| POST | `/order/checkout` | Checkout and place order (stock reserved, cart cleared) |
 | GET | `/order/fetch_placed_order` | Get all placed orders |
 | GET | `/order/single_placed_order/{id}` | Get single order details |
-| PATCH | `/order/cancel/{order_id}` | Cancel an order |
+| PATCH | `/order/cancel/{order_id}` | Cancel an order and restock its items |
 | GET | `/order/shipping_status/{order_id}` | Get shipping status |
-| PATCH | `/order/update_shipping_status/{id}` | Update shipping status (admin only) |
+| PATCH | `/order/update_shipping_status/{id}` | Update shipping status (admin only; cancelling restocks) |
 
 ### Shipping Addresses (`/shipping_addresses`)
 | Method | Endpoint | Description |
@@ -98,7 +98,7 @@ The application is fully containerized and deployed on **Render**.
 ### Payments (`/payment`)
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/payment/razorpay/webhook` | Razorpay webhook handler |
+| POST | `/payment/razorpay/webhook` | Razorpay webhook handler (idempotent) |
 | PATCH | `/payment/status/{order_id}` | Check payment status |
 | PATCH | `/payment/status/all` | Check all payment statuses |
 
@@ -115,6 +115,43 @@ The application is fully containerized and deployed on **Render**.
 - **Email:** SendGrid
 - **Containerization:** Docker & Docker Compose
 - **CI/CD:** GitHub Actions → Codecov → Render
+
+---
+
+## Checkout & Stock Consistency
+
+Checkout is designed so that stock, orders and payments can never get out of sync:
+
+- **One transaction.** `checkout()` and `create_payment()` only `flush()`; the router commits once on success and rolls back on any error. A crash midway leaves no order, payment or stock change behind.
+- **Row-level locking.** The user's cart rows are locked first (a double submit waits and then finds an empty cart). Product rows are then locked in id order (no deadlocks), and stock is checked and deducted under the same lock, so concurrent buyers cannot oversell.
+- **Failed mock payment.** The order is cancelled and the failed payment is recorded, but the cart and stock are left untouched so the customer can retry.
+- **Razorpay.** Stock is reserved at checkout. `payment.failed` releases it once, `payment.captured` after a failure re-reserves it, and duplicate or late webhook events are ignored. If a payment is captured but the stock is already gone, the order stays cancelled and the webhook returns `stock_unavailable` so the payment can be refunded manually.
+- **Cancellation.** Cancelling an order (customer, or admin via shipping status) restocks its items exactly once, even under concurrent requests. An admin cancelling an order that is already shipped or delivered does not restock.
+
+The stock helpers live in `app/services/stock_service.py`.
+
+---
+
+## Running Tests
+
+```bash
+pip install -r requirements.txt
+pytest
+```
+
+Most tests use mocks, but `test/test_checkout.py` runs against a **real PostgreSQL database**, because row locks and concurrent checkouts cannot be mocked. Point `DATABASE_URL` at a throwaway database whose schema is already migrated (`alembic upgrade head`). The tests create their own users, products and orders and delete them afterwards.
+
+```bash
+# Linux / macOS
+export DATABASE_URL="postgresql://postgres:yourpassword@localhost:5432/test_db"
+
+# Windows PowerShell
+$env:DATABASE_URL="postgresql://postgres:yourpassword@localhost:5432/test_db"
+
+pytest
+```
+
+When running `pytest` outside Docker, use `localhost` (or `127.0.0.1`) as the database host. The `postgres` hostname from the Docker `.env` only resolves inside the Compose network. CI runs the full suite against a PostgreSQL 16 service container.
 
 ---
 
@@ -204,12 +241,3 @@ The application is deployed on Render directly from github repository.
 ```bash
 https://e-commerce-ytgi.onrender.com/docs
 ```
-
-
-
-
-
-
-
-
-
