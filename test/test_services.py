@@ -686,7 +686,7 @@ class TestPaymentService:
         assert result is not None
         assert result.payment is not None
         db.add.assert_called()
-        db.commit.assert_called()
+        db.flush.assert_called()
 
     def test_create_mock_payment_failure(self):
         from app.services.payment_service import create_payment
